@@ -2,11 +2,11 @@
 # -*- coding: utf-8 -*-
 """
 FREE Number / OTP Telegram Bot — সম্পূর্ণ ফ্রি, কোনো টাকা লাগবে না
-API: 2oo9 (Voltx) — /liveaccess, number allocation POST {"rid": ...},
+API: 2oo9 (Voltx) — /liveaccess, number allocation POST (পুরো রেঞ্জ,
+     যেমন {"range": "26136XXX"} — প্যানেল যেমন করে),
      /success-otp, /console
 BotFather টোকেন .env-এ বসাতে হবে (BOT_TOKEN)।
-API টোকেন .env-এ আছে (API_TOKEN), bot.py-তে fallback হিসেবেও রাখা আছে
-যাতে মোবাইলে .env নিয়ে ঝামেলা হলে বট তবুও চলে।
+API টোকেন শুধু .env বা Render Environment Variables-এ থাকবে — bot.py-তে লেখা নেই।
 """
 import os
 import re
@@ -31,10 +31,11 @@ _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 load_dotenv(os.path.join(_SCRIPT_DIR, ".env"))
 
 # ---- Config ----
-# টোকেন .env-এ + নিচে fallback হিসেবে বসানো আছে — Pydroid-এ .env না পেলেও চলবে।
-BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip() or "9243924801:AAHPxGjNQTWckYc1KYPiQHJYz9yfWVhg6fE"
+# টোকেন শুধু .env (ফোনে চালালে) বা Render-এর Environment Variables (Render-এ চালালে) থেকে আসবে।
+# কোডে কোনো আসল টোকেন লেখা নেই — তাই এই ফাইল GitHub-এ দিলেও টোকেন ফাঁস হবে না।
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ADMIN_IDS = [int(x.strip()) for x in os.getenv("ADMIN_IDS", "8587704793").split(",") if x.strip()]
-API_TOKEN = os.getenv("API_TOKEN", "").strip() or "MCGEC9L4NAB"
+API_TOKEN = os.getenv("API_TOKEN", "").strip()
 
 DB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "otp.db")
 logging.basicConfig(level=logging.INFO)
@@ -152,7 +153,12 @@ def api_post(data):
         req = urllib.request.Request(
             url, data=json.dumps(data).encode(), headers=h, method="POST")
         with urllib.request.urlopen(req, timeout=25) as r:
-            return json.loads(r.read().decode("utf-8", "ignore"))
+            text = r.read().decode("utf-8", "ignore")
+        try:
+            return json.loads(text)
+        except Exception:
+            # API সাদা লেখায় নম্বর ফেরত দিলেও যাতে হারিয়ে না যায়
+            return {"data": text}
     except urllib.error.HTTPError as e:
         try:
             return {"meta": {"code": e.code}, "error": e.read().decode("utf-8", "ignore")[:200]}
@@ -216,16 +222,64 @@ def api_reason(resp):
     return ""
 
 
+def _extract_full(resp):
+    """API উত্তরের যেকোনো জায়গা থেকে নম্বরটা বের করে।"""
+    if not isinstance(resp, dict):
+        return ""
+    for container in (resp.get("data"), resp):
+        if isinstance(container, str):
+            digits = re.sub(r"\D", "", container)
+            if len(digits) >= 7:
+                return digits
+        if isinstance(container, dict):
+            for key in ("full_number", "number", "phone", "fullNumber", "full"):
+                v = container.get(key)
+                if v:
+                    return str(v)
+            nums = container.get("numbers")
+            if isinstance(nums, list) and nums:
+                first = nums[0]
+                if isinstance(first, str):
+                    return first
+                if isinstance(first, dict):
+                    for key in ("full_number", "number", "phone", "fullNumber"):
+                        if first.get(key):
+                            return str(first.get(key))
+    return ""
+
+
 def alloc_one(rng):
-    """একটা রেঞ্জ থেকে একটা নম্বর নেয়। (full, resp) ফেরত দেয়।"""
-    rid = rng.replace("X", "").replace("x", "")
-    resp = api_post({"rid": rid})
-    data = resp.get("data", {}) if isinstance(resp, dict) else {}
-    full = ""
-    if isinstance(data, dict):
-        full = (data.get("full_number") or data.get("number") or
-                data.get("phone") or data.get("fullNumber") or "")
-    return str(full or ""), rid, resp
+    """একটা রেঞ্জ থেকে একটা নম্বর নেয়। (full, rid, resp) ফেরত দেয়।
+
+    প্যানেল (2oo9 SMS V4, Get Number) যেমন করে, তেমন পুরো রেঞ্জ
+    X-সহ পাঠায় — যেমন 26136XXX। আগে বট X মুছে শুধু 26136
+    পাঠাত, তাতে API 403 দিত, যদিও প্যানেলে ওই রেঞ্জেই নম্বর আসে।
+    তাই একে একে ৩ ভাবে চেষ্টা করে — প্রথম যেটায় নম্বর আসে,
+    সেখানেই থামে:
+      1. {"range": "26136XXX"}  (প্যানেলের মতো পুরো রেঞ্জ)
+      2. {"rid": "26136XXX"}    (পুরো রেঞ্জ, rid নামে)
+      3. {"rid": "26136"}       (আগের মতো, X ছাড়া — শেষ ভরসা)
+    """
+    full_range = str(rng or "").strip()
+    stripped = full_range.replace("X", "").replace("x", "")
+    attempts = [
+        {"range": full_range},
+        {"rid": full_range},
+        {"rid": stripped},
+    ]
+    seen = set()
+    last_resp = {}
+    for payload in attempts:
+        key = json.dumps(payload, sort_keys=True)
+        if key in seen:
+            continue
+        seen.add(key)
+        resp = api_post(payload)
+        last_resp = resp
+        full = _extract_full(resp)
+        if full:
+            return str(full), stripped, resp
+    return "", stripped, last_resp
 
 
 def top_countries(ranges):
